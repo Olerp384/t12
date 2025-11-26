@@ -55,7 +55,10 @@ test:
 build:
   stage: build
   script:
-    - go build -o bin/app ./...
+    - TARGET=${GO_BUILD_TARGET:-.}
+    - OUTPUT=${GO_BUILD_OUTPUT:-bin/app}
+    - mkdir -p "$(dirname "$OUTPUT")"
+    - go build -o "$OUTPUT" "$TARGET"
   artifacts:
     paths: [bin/app]
   needs: ["test"]
