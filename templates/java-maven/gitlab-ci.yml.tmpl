@@ -1,0 +1,159 @@
+image: maven:3.9-eclipse-temurin-__VERSION__
+
+services:
+  - name: docker:24-dind
+    command: ["--tls=false"]
+
+variables:
+  MAVEN_OPTS: "-Dmaven.repo.local=.m2/repository"
+  DOCKER_HOST: tcp://docker:2375
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: ""
+  IMAGE_NAME: "$CI_REGISTRY_IMAGE:__IMAGE_TAG__"
+  SONAR_HOST_URL: "${SONAR_HOST_URL:-http://sonarqube:9000}"
+  SONAR_PROJECT_KEY: "__SONAR_KEY__"
+  NEXUS_URL: "${NEXUS_URL:-http://nexus:8081}"
+
+stages:
+  - lint
+  - test
+  - build
+  - sonar
+  - package
+  - docker
+  - publish
+  - deploy_staging
+  - deploy_prod
+
+cache:
+  key: "maven-${CI_COMMIT_REF_SLUG}"
+  paths:
+    - .m2/repository
+
+before_script:
+  - echo "Using build tool __BUILD_TOOL__ for __LANGUAGE__ (__FRAMEWORK__)"
+  - if [[ -n "$CI_REGISTRY" ]]; then echo "$CI_REGISTRY_PASSWORD" | docker login "$CI_REGISTRY" -u "$CI_REGISTRY_USER" --password-stdin; fi
+
+lint:
+  stage: lint
+  script:
+    - mvn -B -DskipTests compile
+  artifacts:
+    when: always
+    paths: [target]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
+
+test:
+  stage: test
+  script:
+    - mvn -B test
+  artifacts:
+    when: always
+    reports:
+      junit: target/surefire-reports/*.xml
+    paths:
+      - target/surefire-reports
+  rules:
+    - if: '$CI_PIPELINE_SOURCE != "schedule"'
+
+build:
+  stage: build
+  script:
+    - mvn -B package -DskipTests
+  artifacts:
+    paths:
+      - target/*.jar
+  needs: ["test"]
+
+sonar:
+  stage: sonar
+  script:
+    - mvn -B verify sonar:sonar -DskipTests=false -Dsonar.projectKey=$SONAR_PROJECT_KEY -Dsonar.host.url=$SONAR_HOST_URL -Dsonar.login=$SONAR_TOKEN
+  needs: ["test"]
+  rules:
+    - if: '$SONAR_TOKEN'
+
+package:
+  stage: package
+  script:
+    - mvn -B package -DskipTests=false
+  artifacts:
+    paths:
+      - target/*.jar
+  needs: ["build"]
+
+docker_build:
+  stage: docker
+  image: docker:24-cli
+  services:
+    - name: docker:24-dind
+      command: ["--tls=false"]
+  script:
+    - docker build -t "$IMAGE_NAME" -f Dockerfile .
+    - docker tag "$IMAGE_NAME" "$CI_REGISTRY_IMAGE:latest"
+  artifacts:
+    paths: [image-info.txt]
+  after_script:
+    - docker images "$IMAGE_NAME" > image-info.txt
+  needs: ["package"]
+
+publish_artifacts:
+  stage: publish
+  script:
+    - |
+      if [[ -n "$NEXUS_USER" && -n "$NEXUS_PASSWORD" ]]; then
+        FILE=$(ls target/*.jar | head -n1)
+        curl -u "$NEXUS_USER:$NEXUS_PASSWORD" --upload-file "$FILE" "$NEXUS_URL/repository/maven-releases/$(basename "$FILE")"
+      else
+        echo "Nexus credentials not provided, skipping"
+      fi
+  needs: ["package"]
+  rules:
+    - if: '$NEXUS_URL'
+
+docker_push:
+  stage: publish
+  image: docker:24-cli
+  services:
+    - name: docker:24-dind
+      command: ["--tls=false"]
+  script:
+    - docker push "$IMAGE_NAME"
+    - docker push "$CI_REGISTRY_IMAGE:latest"
+  needs: ["docker_build"]
+  rules:
+    - if: '$CI_REGISTRY'
+
+deploy_staging:
+  stage: deploy_staging
+  script:
+    - echo "Deploy to staging with image $IMAGE_NAME"
+    - |
+      if [[ -n "$STAGING_DEPLOY_SCRIPT" ]]; then
+        bash "$STAGING_DEPLOY_SCRIPT" "$IMAGE_NAME"
+      else
+        echo "No staging deploy script configured, skipping"
+      fi
+  environment:
+    name: staging
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+      when: manual
+
+deploy_prod:
+  stage: deploy_prod
+  script:
+    - echo "Deploy to production with image $IMAGE_NAME"
+    - |
+      if [[ -n "$PROD_DEPLOY_SCRIPT" ]]; then
+        bash "$PROD_DEPLOY_SCRIPT" "$IMAGE_NAME"
+      else
+        echo "No production deploy script configured, skipping"
+      fi
+  environment:
+    name: production
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "master"'
+      when: manual

@@ -1,0 +1,29 @@
+# syntax=docker/dockerfile:1
+ARG PY_VERSION=__VERSION__
+FROM python:${PY_VERSION}-slim AS build
+WORKDIR /app
+
+ENV PIP_NO_CACHE_DIR=1
+COPY pyproject.toml* requirements.txt* setup.py* poetry.lock* ./
+
+RUN if [ -f "poetry.lock" ] || grep -qi "poetry" pyproject.toml 2>/dev/null; then \
+      pip install poetry && poetry install --no-root; \
+    elif [ -f "requirements.txt" ]; then \
+      pip install -r requirements.txt; \
+    fi
+
+COPY . .
+RUN if [ -f "pyproject.toml" ]; then \
+      pip install .; \
+    fi
+
+FROM python:${PY_VERSION}-slim AS runtime
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+
+COPY --from=build /usr/local/lib/python*/site-packages /usr/local/lib/python*/site-packages
+COPY --from=build /app ./
+
+EXPOSE 8000
+CMD ["python", "-m", "application"]

@@ -1,0 +1,130 @@
+image: python:__VERSION__-slim
+
+services:
+  - name: docker:24-dind
+    command: ["--tls=false"]
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  DOCKER_HOST: tcp://docker:2375
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: ""
+  IMAGE_NAME: "$CI_REGISTRY_IMAGE:__IMAGE_TAG__"
+  SONAR_HOST_URL: "${SONAR_HOST_URL:-http://sonarqube:9000}"
+  SONAR_PROJECT_KEY: "__SONAR_KEY__"
+
+stages:
+  - lint
+  - test
+  - build
+  - sonar
+  - docker
+  - publish
+  - deploy_staging
+  - deploy_prod
+
+cache:
+  key: "python-${CI_COMMIT_REF_SLUG}"
+  paths:
+    - .cache/pip
+    - .venv
+
+before_script:
+  - python -m pip install --upgrade pip
+  - echo "$CI_REGISTRY_PASSWORD" | docker login "$CI_REGISTRY" -u "$CI_REGISTRY_USER" --password-stdin
+
+lint:
+  stage: lint
+  script:
+    - python -m pip install ruff
+    - ruff check .
+
+test:
+  stage: test
+  script:
+    - |
+      if [[ "__BUILD_TOOL__" == "poetry" ]]; then
+        python -m pip install poetry
+        poetry install --with dev
+        poetry run pytest --junitxml=reports/junit.xml --cov --cov-report=xml
+      else
+        python -m pip install -r requirements.txt
+        python -m pip install pytest pytest-cov
+        pytest --junitxml=reports/junit.xml --cov --cov-report=xml
+      fi
+  artifacts:
+    when: always
+    paths:
+      - reports
+      - .coverage
+      - coverage.xml
+    reports:
+      junit: reports/junit.xml
+
+build:
+  stage: build
+  script:
+    - |
+      if [[ "__BUILD_TOOL__" == "poetry" ]]; then
+        poetry build
+      else
+        python setup.py sdist bdist_wheel || python -m pip wheel .
+      fi
+  artifacts:
+    paths:
+      - dist
+      - *.whl
+  needs: ["test"]
+
+sonar:
+  stage: sonar
+  image: sonarsource/sonar-scanner-cli:latest
+  script:
+    - sonar-scanner -Dsonar.projectKey=$SONAR_PROJECT_KEY -Dsonar.host.url=$SONAR_HOST_URL -Dsonar.login=$SONAR_TOKEN -Dsonar.python.coverage.reportPaths=coverage.xml
+  needs: ["test"]
+  rules:
+    - if: '$SONAR_TOKEN'
+
+docker_build:
+  stage: docker
+  image: docker:24-cli
+  services:
+    - name: docker:24-dind
+      command: ["--tls=false"]
+  script:
+    - docker build -t "$IMAGE_NAME" -f Dockerfile .
+    - docker tag "$IMAGE_NAME" "$CI_REGISTRY_IMAGE:latest"
+  needs: ["build"]
+
+docker_push:
+  stage: publish
+  image: docker:24-cli
+  services:
+    - name: docker:24-dind
+      command: ["--tls=false"]
+  script:
+    - docker push "$IMAGE_NAME"
+    - docker push "$CI_REGISTRY_IMAGE:latest"
+  needs: ["docker_build"]
+  rules:
+    - if: '$CI_REGISTRY'
+
+deploy_staging:
+  stage: deploy_staging
+  script:
+    - echo "Deploy staging with $IMAGE_NAME"
+    - [[ -n "$STAGING_DEPLOY_SCRIPT" ]] && bash "$STAGING_DEPLOY_SCRIPT" "$IMAGE_NAME" || echo "No staging script"
+  environment: { name: staging }
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+      when: manual
+
+deploy_prod:
+  stage: deploy_prod
+  script:
+    - echo "Deploy prod with $IMAGE_NAME"
+    - [[ -n "$PROD_DEPLOY_SCRIPT" ]] && bash "$PROD_DEPLOY_SCRIPT" "$IMAGE_NAME" || echo "No prod script"
+  environment: { name: production }
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "master"'
+      when: manual

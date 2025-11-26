@@ -1,0 +1,126 @@
+image: gradle:8.5.0-jdk__VERSION__
+
+services:
+  - name: docker:24-dind
+    command: ["--tls=false"]
+
+variables:
+  GRADLE_USER_HOME: .gradle
+  DOCKER_HOST: tcp://docker:2375
+  DOCKER_DRIVER: overlay2
+  DOCKER_TLS_CERTDIR: ""
+  IMAGE_NAME: "$CI_REGISTRY_IMAGE:__IMAGE_TAG__"
+  SONAR_HOST_URL: "${SONAR_HOST_URL:-http://sonarqube:9000}"
+  SONAR_PROJECT_KEY: "__SONAR_KEY__"
+
+stages:
+  - lint
+  - test
+  - build
+  - sonar
+  - package
+  - docker
+  - publish
+  - deploy_staging
+  - deploy_prod
+
+cache:
+  key: "gradle-${CI_COMMIT_REF_SLUG}"
+  paths:
+    - .gradle/wrapper
+    - .gradle/caches
+
+before_script:
+  - export GRADLE_CMD="./gradlew"; [[ -x "$GRADLE_CMD" ]] || GRADLE_CMD="gradle"
+  - echo "$CI_REGISTRY_PASSWORD" | docker login "$CI_REGISTRY" -u "$CI_REGISTRY_USER" --password-stdin
+
+lint:
+  stage: lint
+  script:
+    - $GRADLE_CMD clean check -x test
+  artifacts:
+    when: always
+    paths: [build]
+
+test:
+  stage: test
+  script:
+    - $GRADLE_CMD test
+  artifacts:
+    when: always
+    reports:
+      junit: build/test-results/test/*.xml
+    paths:
+      - build/test-results
+
+build:
+  stage: build
+  script:
+    - $GRADLE_CMD assemble -x test
+  artifacts:
+    paths:
+      - build/libs/*.jar
+  needs: ["test"]
+
+sonar:
+  stage: sonar
+  script:
+    - $GRADLE_CMD test jacocoTestReport sonar -Dsonar.projectKey=$SONAR_PROJECT_KEY -Dsonar.host.url=$SONAR_HOST_URL -Dsonar.login=$SONAR_TOKEN
+  needs: ["test"]
+  rules:
+    - if: '$SONAR_TOKEN'
+
+package:
+  stage: package
+  script:
+    - $GRADLE_CMD assemble
+  artifacts:
+    paths:
+      - build/libs/*.jar
+  needs: ["build"]
+
+docker_build:
+  stage: docker
+  image: docker:24-cli
+  services:
+    - name: docker:24-dind
+      command: ["--tls=false"]
+  script:
+    - docker build -t "$IMAGE_NAME" -f Dockerfile .
+    - docker tag "$IMAGE_NAME" "$CI_REGISTRY_IMAGE:latest"
+  needs: ["package"]
+
+docker_push:
+  stage: publish
+  image: docker:24-cli
+  services:
+    - name: docker:24-dind
+      command: ["--tls=false"]
+  script:
+    - docker push "$IMAGE_NAME"
+    - docker push "$CI_REGISTRY_IMAGE:latest"
+  needs: ["docker_build"]
+  rules:
+    - if: '$CI_REGISTRY'
+
+deploy_staging:
+  stage: deploy_staging
+  script:
+    - echo "Deploy staging with $IMAGE_NAME"
+    - [[ -n "$STAGING_DEPLOY_SCRIPT" ]] && bash "$STAGING_DEPLOY_SCRIPT" "$IMAGE_NAME" || echo "No staging script"
+  environment:
+    name: staging
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "develop"'
+      when: manual
+
+deploy_prod:
+  stage: deploy_prod
+  script:
+    - echo "Deploy prod with $IMAGE_NAME"
+    - [[ -n "$PROD_DEPLOY_SCRIPT" ]] && bash "$PROD_DEPLOY_SCRIPT" "$IMAGE_NAME" || echo "No prod script"
+  environment:
+    name: production
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "master"'
+      when: manual

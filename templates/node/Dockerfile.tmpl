@@ -1,0 +1,37 @@
+# syntax=docker/dockerfile:1
+FROM node:18-bullseye AS build
+WORKDIR /app
+
+ARG PACKAGE_MANAGER=__PACKAGE_MANAGER__
+COPY package.json ./
+COPY package-lock.json* yarn.lock* pnpm-lock.yaml* ./
+
+RUN case "$PACKAGE_MANAGER" in \
+      yarn) corepack enable && yarn install --frozen-lockfile ;; \
+      pnpm) corepack enable pnpm && pnpm install --frozen-lockfile ;; \
+      *) npm ci ;; \
+    esac
+
+COPY . .
+RUN case "$PACKAGE_MANAGER" in \
+      yarn) yarn build ;; \
+      pnpm) pnpm build ;; \
+      *) npm run build ;; \
+    esac
+
+FROM node:18-bullseye-slim AS runtime
+WORKDIR /app
+ENV NODE_ENV=production
+
+COPY --from=build /app/package.json /app/package-lock.json* /app/yarn.lock* /app/pnpm-lock.yaml* ./
+COPY --from=build /app/dist /app/dist
+COPY --from=build /app/build /app/build
+
+RUN case "$PACKAGE_MANAGER" in \
+      yarn) corepack enable && yarn install --production --frozen-lockfile ;; \
+      pnpm) corepack enable pnpm && pnpm install --prod --frozen-lockfile ;; \
+      *) npm ci --omit=dev ;; \
+    esac
+
+EXPOSE 3000
+CMD ["node", "dist/index.js"]
